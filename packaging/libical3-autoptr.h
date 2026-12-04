@@ -6,7 +6,10 @@
 #pragma once
 
 #if __has_include(<glib-object.h>) && __has_include(<libical-glib/libical-glib.h>)
+/* Same as evolution-data-server's libecal.h: libical-glib 3 refuses to be included without it. */
+#define LIBICAL_GLIB_UNSTABLE_API 1
 #include <libical-glib/libical-glib.h>
+#undef LIBICAL_GLIB_UNSTABLE_API
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (ICalComponent, g_object_unref)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (ICalDuration, g_object_unref)
