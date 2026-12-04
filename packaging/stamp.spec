@@ -22,8 +22,8 @@ Source1:        https://download.gnome.org/sources/evolution-ews/%{ews_series}/e
 # evolution-ews commit c078b967 "Install development files" (in master after 3.62; Stamp's main expects its layout).
 # Only its header include fixes are used here; the workflow copies this file into the sources folder.
 Source2:        evolution-ews-install-development-files.patch
-# g_autoptr() support for libical-glib 3 types (Fedora 45); see the file's comment.
-Source3:        libical3-autoptr.h
+# Fills the gaps between libical-glib 4 (what upstream targets) and 3 (Fedora 45); see the file's comment.
+Source3:        libical3-compat.h
 
 BuildRequires:  gcc
 BuildRequires:  meson
@@ -106,7 +106,7 @@ mkdevel Microsoft365/common evolution-microsoft365 \
 
 %build
 export PKG_CONFIG_PATH="$PWD/ews-devel/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-# Upstream targets libical-glib 4; with version 3, add the missing g_autoptr() cleanups to every C file.
+# Upstream targets libical-glib 4; with version 3, add libical3-compat.h to every C file.
 if [ "$(pkg-config --modversion libical-glib | cut -d. -f1)" -lt 4 ]; then
   export CFLAGS="%{build_cflags} -include %{SOURCE3}"
 fi
