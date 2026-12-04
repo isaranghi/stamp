@@ -1,0 +1,242 @@
+# Builds an x86_64 RPM of Stamp's upstream main branch on Fedora 45, tests it, and publishes it as a release here.
+# Upstream lives on GitLab (gitlab.gnome.org/jbrummer/stamp) and has no releases yet, so each build is a snapshot of
+# one commit. This repository only holds the build recipe; the code is downloaded from GitLab at build time.
+name: Build RPM for new upstream commit
+
+on:
+  # Check upstream once a day at 06:17 UTC; nothing is built unless main or Fedora's evolution-ews changed.
+  schedule:
+    - cron: '17 6 * * *'
+  # Allow manual runs from the Actions tab.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream branch, tag or full commit hash to build. Empty = main.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if a release already exists for this commit'
+        type: boolean
+        default: false
+
+# By default jobs may only read this repository; only the publish job gets write access.
+permissions:
+  contents: read
+
+# Run one copy at a time, so a scheduled run and a manual run never publish together.
+concurrency:
+  group: upstream-rpm
+  cancel-in-progress: false
+
+env:
+  # The upstream project this repository packages.
+  UPSTREAM_GIT: https://gitlab.gnome.org/jbrummer/stamp.git
+  UPSTREAM_WEB: https://gitlab.gnome.org/jbrummer/stamp
+  FEDORA_IMAGE: registry.fedoraproject.org/fedora:45
+
+jobs:
+  # Decide whether there is anything to build.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      version: ${{ steps.check.outputs.version }}
+      ews: ${{ steps.check.outputs.ews }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      # Work out the commit and its RPM version, and Fedora's current evolution-ews version (Stamp links to its
+      # private library, so a new evolution-ews needs a rebuild). Skip if a release already exists for both.
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git clone -q --bare --filter=blob:none "$UPSTREAM_GIT" upstream.git
+          sha=$(git -C upstream.git rev-parse --verify "${INPUT_REF:-main}^{commit}")
+          short=${sha:0:7}
+          # Commits on main since the start: always goes up, so dnf sees each snapshot as newer.
+          count=$(git -C upstream.git rev-list --count "$sha")
+          date=$(TZ=UTC git -C upstream.git show -s --format=%cd --date=format-local:%Y%m%d "$sha")
+          base=$(git -C upstream.git show "$sha:meson.build" | sed -n "s/^ *version: *'\([^']*\)'.*/\1/p" | head -n1)
+          [ -n "$base" ] || { echo "::error::No version found in upstream meson.build"; exit 1; }
+          base=${base//-/.}
+          # ~ sorts before the plain version (snapshot ahead of a coming release); ^ sorts after it
+          # (snapshot after a release). Use ^ only once upstream has tagged that version.
+          if git -C upstream.git rev-parse -q --verify "refs/tags/$base" >/dev/null ||
+             git -C upstream.git rev-parse -q --verify "refs/tags/v$base" >/dev/null; then sep='^'; else sep='~'; fi
+          version="${base}${sep}${count}.${date}git${short}"
+          ews=$(docker run --rm "$FEDORA_IMAGE" dnf -q repoquery --latest-limit=1 --arch x86_64 \
+                --qf '%{version}\n' evolution-ews-core | tail -n1)
+          [ -n "$ews" ] || { echo "::error::Could not find evolution-ews-core's version on Fedora"; exit 1; }
+          # Git tags can't contain ~ or ^, so the release tag is built from the date, commit and evolution-ews version.
+          tag="snapshot-${date}-${short}-ews${ews}"
+          echo "Upstream commit: $sha"
+          echo "RPM version: $version"
+          echo "Fedora evolution-ews-core: $ews"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists in $GITHUB_REPOSITORY - nothing to do."
+          else
+            { echo "sha=$sha"; echo "version=$version"; echo "ews=$ews"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+          fi
+
+  # Compile and package on a clean Fedora 45: this is a native app linked against Fedora's own libraries.
+  build:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
+      EWS: ${{ needs.check.outputs.ews }}
+    steps:
+      # Download this repository, which holds the RPM recipe (packaging/stamp.spec); don't store a token.
+      - name: Checkout recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Install Fedora's standard packaging tools, and git to download upstream.
+      - name: Install packaging tools
+        run: dnf -y install rpm-build rpmdevtools git-core
+
+      # Install the compiler and libraries the recipe lists, including the exact evolution-ews-core it builds against.
+      - name: Install build requirements
+        run: dnf -y builddep --define "ews_version $EWS" packaging/stamp.spec
+
+      # Pack upstream's code at the chosen commit, and download evolution-ews's source (the URL comes from the recipe).
+      - name: Download sources
+        run: |
+          sources=$(rpm --eval '%{_sourcedir}')
+          mkdir -p "$sources"
+          git clone -q --bare --filter=blob:none "$UPSTREAM_GIT" upstream.git
+          git -C upstream.git archive --format=tar.gz --prefix="stamp-$SHA/" -o "$sources/stamp-$SHA.tar.gz" "$SHA"
+          spectool -g -R -s 1 --define "ews_version $EWS" packaging/stamp.spec
+
+      # Compile and package; the run number becomes the RPM release, so each rebuild is newer than the last.
+      - name: Build RPM
+        run: |
+          rpmbuild -bb \
+            --define "commit $SHA" \
+            --define "snapshot_version $VERSION" \
+            --define "ews_version $EWS" \
+            --define "build_number $GITHUB_RUN_NUMBER" \
+            packaging/stamp.spec
+
+      # Keep the installable RPM apart from the debug packages, which never go into a release.
+      - name: Collect RPMs
+        run: |
+          mkdir -p dist debug
+          for f in "$(rpm --eval '%{_rpmdir}')"/x86_64/*.rpm; do
+            case "$f" in
+              *-debuginfo-*|*-debugsource-*) cp -v "$f" debug/ ;;
+              *) cp -v "$f" dist/ ;;
+            esac
+          done
+
+      # Hand the RPM to the test and publish jobs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+      # Keep the debug packages with the run for a while, for readable crash backtraces when reporting bugs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debuginfo
+          path: debug/*.rpm
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Install the RPM on a clean Fedora 45, the way a real machine would.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      # Get the RPM built by the build job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Install it with dnf; this fails if a dependency can't be satisfied on Fedora 45.
+      - name: Install RPM
+        run: dnf -y install ./rpm/*.rpm
+
+      # Make sure the app's license file is in the package, since we redistribute it.
+      - name: Check license file is included
+        run: rpm -qp --licensefiles rpm/*.rpm | grep .
+
+      # The package repository shows the size from this field; 0 would mean the wrong RPM format.
+      - name: Check size field is set
+        run: |
+          size=$(rpm -qp --qf '%{SIZE}' rpm/*.rpm)
+          echo "SIZE: $size"
+          [ "$size" -gt 0 ]
+
+      # Stamp can't start without evolution-ews's private libraries, so a missing one fails the test;
+      # any other missing library is only a warning.
+      - name: Check for missing libraries
+        run: |
+          missing=$(rpm -ql stamp | xargs -d '\n' ldd 2>/dev/null | grep 'not found' | sort -u || true)
+          if [ -z "$missing" ]; then
+            echo "All libraries found."
+          elif echo "$missing" | grep -q 'evolution\|camel'; then
+            echo "::error::evolution-ews libraries not found:"; echo "$missing"; exit 1
+          else
+            echo "::warning::Libraries missing on a minimal Fedora 45 after installing stamp:"; echo "$missing"
+          fi
+
+      # An upgrade (reinstall) keeps the command; removal leaves nothing behind.
+      - name: Check reinstall and removal
+        run: |
+          dnf -y reinstall ./rpm/*.rpm
+          test -x /usr/bin/stamp
+          dnf -y remove stamp
+          test ! -e /usr/bin/stamp
+          test ! -e /usr/lib64/stamp
+
+  # Publish the tested RPM. Runs no third-party code, so it's the only job with write access.
+  publish:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
+      EWS: ${{ needs.check.outputs.ews }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Get the tested RPM.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Create a release for this snapshot (notes link the exact upstream commit and build script), or on a forced
+      # rebuild add the new RPM first, then remove older RPMs, so the release is never left without an RPM.
+      - name: Publish release
+        run: |
+          notes=$(printf 'Snapshot of upstream main: %s\nBuilt against Fedora 45 evolution-ews-core %s\nBuild script: %s\n' \
+            "$UPSTREAM_WEB/-/commit/$SHA" "$EWS" \
+            "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/upstream-rpm.yml")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$notes"
+            new_names=$(cd rpm && ls *.rpm)
+            for old in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name | select(endswith(".rpm"))'); do
+              if ! printf '%s\n' $new_names | grep -qxF "$old"; then
+                gh release delete-asset "$TAG" "$old" -R "$GITHUB_REPOSITORY" --yes
+              fi
+            done
+          else
+            gh release create "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" \
+              --title "Stamp $VERSION (RPM)" \
+              --notes "$notes"
+          fi
