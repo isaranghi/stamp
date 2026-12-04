@@ -22,6 +22,8 @@ Source1:        https://download.gnome.org/sources/evolution-ews/%{ews_series}/e
 # evolution-ews commit c078b967 "Install development files" (in master after 3.62; Stamp's main expects its layout).
 # Only its header include fixes are used here; the workflow copies this file into the sources folder.
 Source2:        evolution-ews-install-development-files.patch
+# g_autoptr() support for libical-glib 3 types (Fedora 45); see the file's comment.
+Source3:        libical3-autoptr.h
 
 BuildRequires:  gcc
 BuildRequires:  meson
@@ -49,6 +51,7 @@ BuildRequires:  pkgconfig(gpgme)
 BuildRequires:  pkgconfig(webkitgtk-6.0)
 BuildRequires:  pkgconfig(webkitgtk-web-process-extension-6.0)
 BuildRequires:  pkgconfig(gdk-pixbuf-2.0)
+BuildRequires:  pkgconfig(libical-glib)
 # Required by the evolution-ews pkg-config files %%prep writes.
 BuildRequires:  pkgconfig(libebackend-1.2)
 BuildRequires:  pkgconfig(libecal-2.0)
@@ -103,6 +106,10 @@ mkdevel Microsoft365/common evolution-microsoft365 \
 
 %build
 export PKG_CONFIG_PATH="$PWD/ews-devel/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+# Upstream targets libical-glib 4; with version 3, add the missing g_autoptr() cleanups to every C file.
+if [ "$(pkg-config --modversion libical-glib | cut -d. -f1)" -lt 4 ]; then
+  export CFLAGS="%{build_cflags} -include %{SOURCE3}"
+fi
 # devel=false: no "development version" stripes on the window.
 # calendar=false: the calendar view needs jbrummer's gnome-calendar fork built as a library; left out for now.
 %meson -Ddevel=false -Dcalendar=false

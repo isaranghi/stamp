@@ -109,14 +109,14 @@ jobs:
       - name: Install build requirements
         run: dnf -y builddep --define "ews_version $EWS" packaging/stamp.spec
 
-      # Pack upstream's code at the chosen commit, add our patch, and download evolution-ews's source (URL from the recipe).
+      # Pack upstream's code at the chosen commit, add our patch and header, and download evolution-ews's source (URL from the recipe).
       - name: Download sources
         run: |
           sources=$(rpm --eval '%{_sourcedir}')
           mkdir -p "$sources"
           git clone -q --bare --filter=blob:none "$UPSTREAM_GIT" upstream.git
           git -C upstream.git archive --format=tar.gz --prefix="stamp-$SHA/" -o "$sources/stamp-$SHA.tar.gz" "$SHA"
-          cp -v packaging/*.patch "$sources/"
+          cp -v packaging/*.patch packaging/*.h "$sources/"
           spectool -g -R -s 1 --define "ews_version $EWS" packaging/stamp.spec
 
       # Compile and package; the run number becomes the RPM release, so each rebuild is newer than the last.
