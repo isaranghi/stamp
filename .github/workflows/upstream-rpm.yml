@@ -33,6 +33,9 @@ env:
   UPSTREAM_GIT: https://gitlab.gnome.org/jbrummer/stamp.git
   UPSTREAM_WEB: https://gitlab.gnome.org/jbrummer/stamp
   FEDORA_IMAGE: registry.fedoraproject.org/fedora:45
+  # Added to upstream's commit count in the RPM version. Keep at 0, unless upstream ever rewrites main so the count
+  # drops: then raise it so the next version is higher than the last published one (dnf only upgrades upward).
+  COUNT_OFFSET: 0
 
 jobs:
   # Decide whether there is anything to build.
@@ -57,7 +60,7 @@ jobs:
           sha=$(git -C upstream.git rev-parse --verify "${INPUT_REF:-main}^{commit}")
           short=${sha:0:7}
           # Commits on main since the start: always goes up, so dnf sees each snapshot as newer.
-          count=$(git -C upstream.git rev-list --count "$sha")
+          count=$(( $(git -C upstream.git rev-list --count "$sha") + COUNT_OFFSET ))
           date=$(TZ=UTC git -C upstream.git show -s --format=%cd --date=format-local:%Y%m%d "$sha")
           base=$(git -C upstream.git show "$sha:meson.build" | sed -n "s/^ *version: *'\([^']*\)'.*/\1/p" | head -n1)
           [ -n "$base" ] || { echo "::error::No version found in upstream meson.build"; exit 1; }
@@ -106,13 +109,14 @@ jobs:
       - name: Install build requirements
         run: dnf -y builddep --define "ews_version $EWS" packaging/stamp.spec
 
-      # Pack upstream's code at the chosen commit, and download evolution-ews's source (the URL comes from the recipe).
+      # Pack upstream's code at the chosen commit, add our patch, and download evolution-ews's source (URL from the recipe).
       - name: Download sources
         run: |
           sources=$(rpm --eval '%{_sourcedir}')
           mkdir -p "$sources"
           git clone -q --bare --filter=blob:none "$UPSTREAM_GIT" upstream.git
           git -C upstream.git archive --format=tar.gz --prefix="stamp-$SHA/" -o "$sources/stamp-$SHA.tar.gz" "$SHA"
+          cp -v packaging/*.patch "$sources/"
           spectool -g -R -s 1 --define "ews_version $EWS" packaging/stamp.spec
 
       # Compile and package; the run number becomes the RPM release, so each rebuild is newer than the last.

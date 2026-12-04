@@ -17,13 +17,16 @@ License:        GPL-3.0-or-later
 URL:            https://gitlab.gnome.org/jbrummer/stamp
 # Made by the workflow with git archive from upstream's repository, with the top folder stamp-<commit>.
 Source0:        %{name}-%{commit}.tar.gz
-# Fedora ships evolution-ews's libraries but not its headers; Stamp's own helper script makes them from this source.
+# Fedora ships evolution-ews's libraries but not its headers or pkg-config files; %%prep makes them from this source.
 Source1:        https://download.gnome.org/sources/evolution-ews/%{ews_series}/evolution-ews-%{ews_version}.tar.xz
+# evolution-ews commit c078b967 "Install development files" (in master after 3.62; Stamp's main expects its layout).
+# Only its header include fixes are used here; the workflow copies this file into the sources folder.
+Source2:        evolution-ews-install-development-files.patch
 
 BuildRequires:  gcc
 BuildRequires:  meson
 BuildRequires:  gettext
-BuildRequires:  python3
+BuildRequires:  patch
 BuildRequires:  blueprint-compiler
 BuildRequires:  desktop-file-utils
 BuildRequires:  evolution-ews-core = %{ews_version}
@@ -46,7 +49,7 @@ BuildRequires:  pkgconfig(gpgme)
 BuildRequires:  pkgconfig(webkitgtk-6.0)
 BuildRequires:  pkgconfig(webkitgtk-web-process-extension-6.0)
 BuildRequires:  pkgconfig(gdk-pixbuf-2.0)
-# Required by the evolution-ews pkg-config files the helper script writes.
+# Required by the evolution-ews pkg-config files %%prep writes.
 BuildRequires:  pkgconfig(libebackend-1.2)
 BuildRequires:  pkgconfig(libecal-2.0)
 BuildRequires:  pkgconfig(libedata-cal-2.0)
@@ -67,14 +70,42 @@ main branch (commit %{commit}).
 %prep
 %setup -q -n %{name}-%{commit}
 %setup -q -T -D -a 1 -n %{name}-%{commit}
-# Make the evolution-ews headers and pkg-config files, then point them at Fedora's libraries in %%{_libdir}.
-python3 build-aux/install-evolution-ews-devel.py --source evolution-ews-%{ews_version} --prefix "$PWD/ews-devel"
-sed -i 's|^libdir=.*|libdir=%{_libdir}|' ews-devel/lib/pkgconfig/*.pc
+# Recreate what evolution-ews master installs (headers in include/evolution-ews/<library>/ plus a .pc file per
+# library), from the %%{ews_version} source with the patch's header fixes. The .pc files follow the patch's
+# cmake/evolution-ews.pc.in, and link to Fedora's installed libraries in %%{_libdir}/evolution-ews.
+ews=evolution-ews-%{ews_version}
+patch -p1 -d "$ews" -i %{SOURCE2}
+dev="$PWD/ews-devel"
+mkdevel() { # source folder, library name, pkg-config requirements
+  mkdir -p "$dev/include/evolution-ews/$2" "$dev/pkgconfig"
+  cp -p "$ews/src/$1"/*.h "$dev/include/evolution-ews/$2/"
+  cat > "$dev/pkgconfig/$2.pc" <<EOF
+prefix=%{_prefix}
+libdir=%{_libdir}
+privlibdir=%{_libdir}/evolution-ews
+includedir=$dev/include/evolution-ews
+
+Name: $2
+Description: $2 from evolution-ews %{ews_version}, made for building Stamp
+Version: %{ews_version}
+Requires: $3
+Libs: -L\${privlibdir} -l$2 -Wl,-rpath,\${privlibdir}
+Cflags: -I\${includedir}
+EOF
+}
+v=%{ews_version}
+mkdevel common evolution-ews-common \
+  "camel-1.2 >= $v libedata-cal-2.0 >= $v libedataserver-1.2 >= $v libsoup-3.0"
+mkdevel EWS/common evolution-ews \
+  "evolution-ews-common = $v camel-1.2 >= $v libebackend-1.2 >= $v libecal-2.0 >= $v libedata-cal-2.0 >= $v libedataserver-1.2 >= $v libsoup-3.0 libxml-2.0"
+mkdevel Microsoft365/common evolution-microsoft365 \
+  "evolution-ews-common = $v camel-1.2 >= $v libebackend-1.2 >= $v libecal-2.0 >= $v libedata-cal-2.0 >= $v libedataserver-1.2 >= $v libsoup-3.0 json-glib-1.0"
 
 %build
-export PKG_CONFIG_PATH="$PWD/ews-devel/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PKG_CONFIG_PATH="$PWD/ews-devel/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # devel=false: no "development version" stripes on the window.
-%meson -Ddevel=false
+# calendar=false: the calendar view needs jbrummer's gnome-calendar fork built as a library; left out for now.
+%meson -Ddevel=false -Dcalendar=false
 %meson_build
 
 %install
