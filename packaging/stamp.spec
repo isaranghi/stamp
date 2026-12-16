@@ -103,6 +103,9 @@ mkdevel EWS/common evolution-ews \
   "evolution-ews-common = $v camel-1.2 >= $v libebackend-1.2 >= $v libecal-2.0 >= $v libedata-cal-2.0 >= $v libedataserver-1.2 >= $v libsoup-3.0 libxml-2.0"
 mkdevel Microsoft365/common evolution-microsoft365 \
   "evolution-ews-common = $v camel-1.2 >= $v libebackend-1.2 >= $v libecal-2.0 >= $v libedata-cal-2.0 >= $v libedataserver-1.2 >= $v libsoup-3.0 json-glib-1.0"
+# Upstream requires evolution-ews >= 3.63.1 only because that release first installs .pc files (Stamp issue #254);
+# the files above stand in for them, so drop the version check.
+sed -i -E "s/dependency\('(evolution-ews|evolution-microsoft365)', *version: *'[^']*'\)/dependency('\1')/" src/meson.build
 
 %build
 export PKG_CONFIG_PATH="$PWD/ews-devel/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
